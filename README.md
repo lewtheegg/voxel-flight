@@ -177,10 +177,12 @@ To skip the screen while testing, set `FORCE_PLANE` to 0, 1 or 2.
   - **Layout.** At most one per 256×256 area, 64–86 cells in radius, built on flattened ground.
     Blocks are 24 cells with 2-cell streets. A pair of 3-cell avenues crosses at the centre, each
     running down a 19-cell boulevard (paving, lawns, a row of trees each side) with the buildings
-    kept back, so there's an open corridor between the towers. Outside the city an avenue carries
-    on as a one-cell lane.
-  - **Separate buildings.** Each block holds one, two or four lots, and each lot one building
-    standing back 2–4 cells from its edges, with paving or lawn around it. Every building has
+    kept back, so there's an open corridor between the towers. Avenues carry on out of town as
+    highways (below); one with nowhere to go stops at the edge of town, or runs down to a port.
+  - **Separate buildings.** Each block holds one lot or two side by side (downtown always two), and
+    each lot one chunky building (at least 6 cells across) standing back from its edges, with
+    paving or lawn around it. Buildings beside a boulevard are trimmed back to its edge, or left
+    out if they'd be too thin. Every building has
     its own random height, wall material (pale stone, blue glass, smoked glass, brick) and shape
     (plain box, setback, tower on a wide podium, the odd mast with a blinking red light). Roofs
     are flat, square and a different colour from the walls, and buildings are drawn with crisp
@@ -198,10 +200,25 @@ To skip the screen while testing, set `FORCE_PLANE` to 0, 1 or 2.
   sit on piers. At night they have deck lamps and red lights on the towers. They are real 3D
   objects with a depth test, so you see the water under them and hills or towers in front hide
   them.
-- **Country roads.** Farmland lanes (a grid every 64 cells) and city avenues running out into
-  the countryside keep to a smooth level of their own: slightly higher ground is cut away (a
-  cutting), much higher ground means a tunnel (the hill stays, with a dark tunnel mouth at each
-  end), and small dips are filled in (an embankment).
+- **Highways.** Every city's east and south avenues link to the next city that way (same row or
+  column of 256-cell areas first, then the diagonals, then two areas away), so roads always lead
+  somewhere. A link runs straight out along the avenue for up to 60 cells (where bridges go),
+  then a connecting road to the other city's avenue. Through mountains and canyons the
+  connecting road winds from side to side like a pass; over lakes and sea it runs on a causeway.
+  The pieces touching each 256-cell area are worked out once and cached (`hwBlock`).
+- **Ports.** An avenue with no highway that meets open water just past the edge of town runs
+  down to the shore and ends in a port: a concrete pier with a T-head, an orange or yellow crane
+  over the water, and a ship moored alongside (hull, deck house, funnel, a couple of
+  containers), lit at night. Drawn in 3D like the bridges; the autopilot climbs over the crane.
+- **Boats.** Rare: at most one every couple of minutes, and only on big open water (the sea or a
+  large lake: a square about 50 cells across has to be all water). A white sailing yacht, a
+  motor launch or a red fishing boat cruises slowly with a white wake, steering away from the
+  shore, with masthead and red/green side lights at night. The autopilot keeps above masts.
+- **Country roads.** Farmland lanes (a grid every 64 cells, only where the whole stretch between
+  two crossroads is farmland, so the grid closes off neatly at its edge) and the highways keep to
+  a smooth level of their own: they follow the ground up to 5 units above it, only higher ground
+  is cut away (a shallow cutting), much higher ground means a tunnel (with a dark tunnel mouth at
+  each end), and small dips are filled in (an embankment).
 - **Villages.** At most one per 64×64 block away from cities: lanes every 8 cells with the odd
   street lamp, and small cottages (about one per 7×7 square) standing apart in big gardens with
   trees. A third of them have warm lit windows at night.
@@ -351,9 +368,37 @@ section named.
 | `SMOOTH_DIST` (terrain renderer) | 45 | How far out terrain heights, shading and material edges are smoothed |
 | `BIOME_BLEND` | 112 | Width of the soft border between biomes (out of 256 per band, max 128) |
 | `HORIZON_Y` | 20 | Horizon row; lower = looking more level |
+| `TAN_HALF_FOV` / `PLANE_SCALE` | 0.75 / 1.0 | Lens width (0.75 = about 74°; a narrower 0.5 makes the world look bigger and roofs flatter, but the flight looks jerkier and the plane sits low in the frame); size of the plane, its camera, speed and aerobatics |
+| `HW_STRAIGHT` / `HW_WIGGLE` (highways) | 60 / 11 | Straight road out of town before the connecting road; how far mountain roads swing from side to side |
+| `PORT_PIER` / `PORT_CRANE` (bridges) | 24 / 34 | Port pier length (cells), crane height above the sea |
+| `MAP_VIEW` / `DEBUG_START_AT_PORT` | false | Debug: show the streamed map from above (roads white, bridges cyan, ports yellow, the plane red); start out at sea heading for a port |
+| `PANEL` / `DISPLAY_TUNE` | `&PANEL_ORIGINAL` / false | Which OLED drive profile to use (see "Display panel profiles" below); tuning mode for a new panel |
 | `ZFAR` / `FOG_START` | 100 / 0.45 | View distance (must stay well under 128); where the haze begins |
 | `SEA` | 40 | Water level |
 | `MAT_RGB` / `MAT_GLOW` | | Day colour and night glow of every material |
+
+## Display panel profiles
+
+Panels from different batches drive dark shades differently. With the library's default settings,
+the panel this was built on showed faint green/blue bands in dim night scenes that moved with the
+view. The SSD1357's drive settings are therefore kept as named profiles in `voxel-flight.ino`
+(search for "display panel profiles"):
+
+- `PANEL_STANDARD`: the library's own settings. Start here with a different panel.
+- `PANEL_ORIGINAL`: tuned for the original 0.6" panel. Pre-charge voltage 0x08 instead of 0x17
+  gives deep blacks and no night banding (lower values were just darker; the faster clock 0xF1
+  looked slightly green).
+
+`PANEL` picks the one in use, and the serial monitor prints its name at boot.
+
+To tune a new panel, set `DISPLAY_TUNE = true` and upload. The game freezes at night with a label
+(P0, P1, ...) in the top-left corner, and each BOOT press switches to the next set in `TUNE_SET`.
+P0 is the standard settings, and each other set changes one thing. The serial monitor prints the
+values of each set. Note which sets look best, try combinations of them in a second round, then
+copy the winner into a new profile and point `PANEL` at it.
+
+The night fog is also dithered between its 16 levels, so distance haze has no hard steps of its
+own.
 
 ## Design rules (carried over from spore-cell)
 
@@ -395,3 +440,4 @@ section named.
 | 2026-11-18 | Balloons appear more reliably and closer to the route; balloon flybys (a pass alongside, sometimes a turn back for a second pass) |
 | 2026-11-18 | Sun and moon rise, cross and set within the visible sky; smooth biome map (no walls at biome borders); integer balloon drawing |
 | 2026-11-18 | USB frame capture and GIF tools; fixed: dark bar under the plane during loops (plane buffer read past its cleared area), black star specks at dawn, slow bridges at night, overlapping selection-screen labels; tidier suspension cables |
+| 2026-12-04 | No smoothing next to buildings, so roofs stay flat; chunkier buildings (at least 6 cells, never four to a block); the plane hides behind buildings and hills, and pulls up hard rather than clip a roof; highways linking neighbouring cities, winding through mountains and crossing water on causeways; ports with a pier, crane and ship; farm lanes close off at the farmland's edge; shallower road cuttings; stockier bridge towers; less camera roll. (A narrower lens was tried and reverted: it made the flight look jerky.) Rare boats on big open water. Dithered night fog; OLED panel profiles with a BOOT-button tuning mode (the original panel uses a lower pre-charge voltage: deep blacks, no night banding) |

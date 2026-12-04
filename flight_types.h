@@ -79,6 +79,37 @@ struct PlaneDef {
 enum Trick : uint8_t { TRICK_NONE, TRICK_LOOP, TRICK_ROLL };
 
 // A bridge carrying a city avenue over water (world cells, deck height in height units)
+// Highways between neighbouring cities, kept per 256-cell area: each piece is a straight line
+// from (x0, y0) to (x1, y1) in world cells; `wiggle` pieces wind through mountains and cross water
+// on a causeway. ux/uy is the unit direction (2.14 fixed point), len its length in cells.
+struct HwSeg { int32_t x0, y0, x1, y1; int32_t ux, uy, len; uint8_t wiggle, phase; };
+const int HW_MAX_SEGS = 14;
+struct HwBlock { int32_t bx, by; uint32_t seed; uint8_t n, mask, portMask; uint8_t portD[4]; bool valid; HwSeg s[HW_MAX_SEGS]; };
+// mask: which of the area's own city's avenues carry on out of town (1 east, 2 west, 4 south, 8 north)
+// portMask: avenues with no highway that run down to open water instead, ending in a port
+// portD[k] cells from the centre (the first water)
+
+// A port where an avenue with nowhere else to go meets open water: a pier along (dx, dy) from the
+// shore at (x, y), with a crane and a moored ship
+struct Port { int32_t x, y; int8_t dx, dy; bool used; uint8_t style; };
+
+// Display controller settings for one particular OLED panel (SSD1357 registers). Panels vary, so
+// these are tuned per panel with the DISPLAY_TUNE mode and kept as named profiles.
+struct DisplayProfile {
+  const char *name;
+  uint8_t clk;              // 0xB3 clock: high nibble oscillator speed, low nibble divider
+  uint8_t reset, precharge; // 0xB1 phase 1 (reset) and phase 2 (pre-charge) lengths, 2..15 clocks
+  uint8_t pre2;             // 0xB6 second pre-charge period, clocks
+  uint8_t preV;             // 0xBB pre-charge voltage
+  uint8_t vcomh;            // 0xBE COM deselect voltage
+  uint8_t ccA, ccB, ccC;    // 0xC1 contrast current per colour
+  uint8_t master;           // 0xC7 master current, 0..15
+  uint8_t lutMin;           // grey-level table: 0 = the library's; else its darkest levels are lifted to at least lutMin + level
+};
+
+// A boat cruising on open water (world cells; heading in radians; kind 0 yacht, 1 launch, 2 trawler)
+struct Boat { float x, y, hd, speed; bool used; uint8_t kind; };
+
 // A hot air balloon drifting on the wind (world cells; h = envelope centre in height units)
 struct Balloon { float x, y, h, vx, vy; bool active; uint8_t look; };
 

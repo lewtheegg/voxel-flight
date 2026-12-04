@@ -53,17 +53,26 @@ uint8_t  smooth32[32];
 const uint32_t FRAME_MS = 33;      // ~30 fps target
 
 // Camera / projection. Horizontal: 1 map cell = 1 unit. Vertical: heights 0..255, 2 per cell.
-const float TAN_HALF_FOV = 0.75f;              // horizontal half field of view (about 74 deg total)
+// The lens: a wide 74 deg. (A narrower 53 deg lens made the world look bigger and roof lines flatter,
+// but the flight felt jerkier and the plane drifted out of the bottom of the frame.)
+const float TAN_HALF_FOV = 0.75f;              // horizontal half field of view
+const int32_t TAN_HALF_FOV_Q8 = (int32_t)(TAN_HALF_FOV * 256);   // the same, for the integer renderer
 const float KX = 32.0f / TAN_HALF_FOV;         // pixels per cell at distance 1
+// The plane, its camera, its speed and its aerobatics are scaled by this (1 = as designed).
+const float PLANE_SCALE = 1.0f;
+const int32_t SHADOW_INV_PS = (int32_t)(256 / PLANE_SCALE);
 const float KY = KX / 2;                       // pixels per height unit at distance 1
 const int   HORIZON_Y = 20;                    // screen row of the horizon (camera looks slightly down)
 const float ZFAR = 100;                        // view distance in cells
 const float FOG_START = 0.45f;                 // fraction of ZFAR where the haze begins
-const float CAM_ROLL_SHARE = 0.4f;             // how much of the bank the camera follows
+const float CAM_ROLL_SHARE = 0.2f;             // how much of the bank the camera follows (more made towers lean)
 const uint32_t CITY_SEARCH_FRAMES = 1800;      // look for a city to fly to about once a minute
 
 // Selection screen
 const int SHOW_FRAMES = 105;                   // each plane is shown for 3.5 s
+const bool DISPLAY_TUNE = false;                // tune the OLED's drive settings (see PANEL_STANDARD)
+const bool DEBUG_START_AT_PORT = false;         // debug: start out at sea flying at a port
+const bool MAP_VIEW = false;                    // debug: show the map from above instead of the flight
 const bool CAPTURE_FRAMES = false;              // true: also send every frame over USB, for recording
                                                // videos with tools/capture.ps1 (see README)
 const int FORCE_PLANE = -1;                  // -1 = choose on the selection screen; 0..2 = always that plane
@@ -163,6 +172,65 @@ static void oledSend(const uint8_t *d, int n, int dc) {   // short blocking tran
   t.user = (void *)(intptr_t)dc;
   if (n <= 4) { t.flags = SPI_TRANS_USE_TXDATA; memcpy(t.tx_data, d, n); } else t.tx_buffer = d;
   spi_device_polling_transmit(oledDev, &t);
+}
+
+// ---- display panel profiles ----
+// The SSD1357's drive settings decide how evenly it shows dark shades; some panels show faint
+// horizontal bands in dim areas (night scenes) with the library's defaults. PANEL picks the
+// profile for the panel in use: PANEL_STANDARD is the library's own settings (start there with a
+// different panel), PANEL_ORIGINAL is tuned for the 0.6" panel this project was built on. To tune
+// a panel, set DISPLAY_TUNE (near the top): the game runs at night with the current test set
+// shown top-left, BOOT steps through TUNE_SET, and the details go to the serial monitor.
+//                                            name        clk  rst pre pre2 preV vcomh  ccA   ccB   ccC  mstr lut
+const DisplayProfile PANEL_STANDARD       = { "standard", 0xB0, 2,  3,  8,  0x17, 0x05, 0x88, 0x32, 0x88, 0x0F, 0 };
+const DisplayProfile PANEL_ORIGINAL       = { "original", 0xB0, 2,  3,  8,  0x08, 0x05, 0x88, 0x32, 0x88, 0x0F, 0 };   // tuned 2026-12-04: lower pre-charge voltage, deep blacks, no night banding
+const DisplayProfile *PANEL = &PANEL_ORIGINAL;
+
+// Test sets for DISPLAY_TUNE: the library's settings, then one change at a time
+const DisplayProfile TUNE_SET[] = {
+  { "P0 standard",          0xB0, 2,  3,  8,  0x17, 0x05, 0x88, 0x32, 0x88, 0x0F, 0 },
+  { "P1 longer precharge",  0xB0, 5,  8,  8,  0x17, 0x05, 0x88, 0x32, 0x88, 0x0F, 0 },
+  { "P2 longest precharge", 0xB0, 8,  15, 8,  0x17, 0x05, 0x88, 0x32, 0x88, 0x0F, 0 },
+  { "P3 long 2nd precharge",0xB0, 2,  3,  15, 0x17, 0x05, 0x88, 0x32, 0x88, 0x0F, 0 },
+  { "P4 low precharge V",   0xB0, 2,  3,  8,  0x08, 0x05, 0x88, 0x32, 0x88, 0x0F, 0 },
+  { "P5 high precharge V",  0xB0, 2,  3,  8,  0x1F, 0x05, 0x88, 0x32, 0x88, 0x0F, 0 },
+  { "P6 low VCOMH",         0xB0, 2,  3,  8,  0x17, 0x00, 0x88, 0x32, 0x88, 0x0F, 0 },
+  { "P7 high VCOMH",        0xB0, 2,  3,  8,  0x17, 0x07, 0x88, 0x32, 0x88, 0x0F, 0 },
+  { "P8 lifted dark greys", 0xB0, 2,  3,  8,  0x17, 0x05, 0x88, 0x32, 0x88, 0x0F, 6 },
+  { "P9 faster clock",      0xF1, 2,  3,  8,  0x17, 0x05, 0x88, 0x32, 0x88, 0x0F, 0 },
+  { "P10 slower clock",     0x50, 2,  3,  8,  0x17, 0x05, 0x88, 0x32, 0x88, 0x0F, 0 },
+  // then try a second round around the winners, e.g. for the original panel P4's voltage won and
+  // 0x04 / 0x00 were just darker; 0x08 with the faster clock looked a little green
+};
+const int TUNE_N = sizeof(TUNE_SET) / sizeof(TUNE_SET[0]);
+int tuneIdx = 0;
+
+static const uint8_t LIB_MLUT[63] = {   // the library's grey-level table
+  0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11,
+  0x12, 0x13, 0x15, 0x17, 0x19, 0x1B, 0x1D, 0x1F, 0x21, 0x23, 0x25, 0x27, 0x2A, 0x2D, 0x30, 0x33,
+  0x36, 0x39, 0x3C, 0x3F, 0x42, 0x45, 0x48, 0x4C, 0x50, 0x54, 0x58, 0x5C, 0x60, 0x64, 0x68, 0x6C,
+  0x70, 0x74, 0x78, 0x7D, 0x82, 0x87, 0x8C, 0x91, 0x96, 0x9B, 0xA0, 0xA5, 0xAA, 0xAF, 0xB4 };
+uint8_t lutBuf[63];                      // (in RAM: sent by the DMA-capable SPI driver)
+
+static void oledCmd(uint8_t cmd, const uint8_t *data, int n) {
+  oledSend(&cmd, 1, 0);
+  if (n) oledSend(data, n, 1);
+}
+
+// Send a panel profile to the display (between frames; waits for any frame still going out)
+void applyDisplayProfile(const DisplayProfile &p) {
+  if (!oledDev) return;
+  if (dmaPending) { spi_transaction_t *r; spi_device_get_trans_result(oledDev, &r, portMAX_DELAY); dmaPending = false; }
+  uint8_t b[3];
+  b[0] = p.clk; oledCmd(0xB3, b, 1);
+  b[0] = (uint8_t)(((p.precharge & 15) << 4) | (p.reset & 15)); oledCmd(0xB1, b, 1);
+  b[0] = p.pre2; oledCmd(0xB6, b, 1);
+  b[0] = p.preV; oledCmd(0xBB, b, 1);
+  b[0] = p.vcomh; oledCmd(0xBE, b, 1);
+  b[0] = p.ccA; b[1] = p.ccB; b[2] = p.ccC; oledCmd(0xC1, b, 3);
+  b[0] = p.master; oledCmd(0xC7, b, 1);
+  for (int i = 0; i < 63; i++) lutBuf[i] = p.lutMin ? (uint8_t)max((int)LIB_MLUT[i], p.lutMin + i) : LIB_MLUT[i];
+  oledCmd(0xB8, lutBuf, 63);
 }
 
 void blit() {
@@ -344,6 +412,35 @@ static inline bool treeAt(int x, int y, int density, int &h) {
   return true;
 }
 
+// Farm lanes: a grid every 64 cells. A stretch of lane between two crossroads is only there if
+// both crossroads are in farmland, so the grid closes off neatly at the edge of the farmland
+// instead of leaving lanes that stop dead at the border.
+void biomeAt(int x, int y, int &band, int &other, int &w);
+static bool farmNode(int x, int y) {
+  int band, other, w;
+  biomeAt(x, y, band, other, w);
+  return biomeOrder[band] == B_FARMLAND;
+}
+bool farmLane(int x, int y) {
+  bool vx = ((x - 5) & 63) == 0, vy = ((y - 5) & 63) == 0;
+  if (!vx && !vy) return false;
+  // the whole stretch must be farmland (both crossroads and three points between), or the lane
+  // would come and go where a strip of another biome crosses it
+  if (vx) {
+    int y0 = ((y - 5) & ~63) + 5;
+    bool ok = true;
+    for (int k = 0; k <= 64 && ok; k += 16) ok = farmNode(x, y0 + k);
+    if (ok) return true;
+  }
+  if (vy) {
+    int x0 = ((x - 5) & ~63) + 5;
+    bool ok = true;
+    for (int k = 0; k <= 64 && ok; k += 16) ok = farmNode(x0 + k, y);
+    if (ok) return true;
+  }
+  return false;
+}
+
 // Set by terrain() before each biomeHeight call: how strongly the canyon terraces show (0..256),
 // and the neighbouring biome blended in at this cell (for the flat ground under towns)
 int terraceK = 256, blendOther = -1, blendW = 0;
@@ -377,7 +474,7 @@ int biomeHeight(int biome, int x, int y, const Octaves &o, TerrainInfo &t, bool 
         if (treeAt(x, y, 150, h)) force(t, primary, M_FOREST); else force(t, primary, M_GRASS);
         return h;
       }
-      if (((x - 5) & 63) == 0 || ((y - 5) & 63) == 0) { force(t, primary, M_ROAD); if (primary) t.flags |= F_LANE; return h; }
+      if (primary && farmLane(x, y)) { force(t, primary, M_ROAD); t.flags |= F_LANE; return h; }
       int wx = x + (o.c >> 3), wy = y + (o.b >> 3);       // wobbly field edges
       uint32_t f = hash32((wx >> 3) * 5 + 1, (wy / 7) * 3 + 2);
       if ((wx & 7) == 0 || (wy % 7) == 0) {               // field boundary
@@ -485,17 +582,28 @@ bool applyCity(int x, int y, int &h, TerrainInfo &t, const Octaves &o) {
   if (!cityParams(sgx, sgy, cx, cy, R)) return false;
   int dx = x - cx, dy = y - cy, d2 = dx * dx + dy * dy;
   bool avenue = abs(dx) <= AVENUE_HALF || abs(dy) <= AVENUE_HALF;
-  if (d2 >= R * R) {                                     // outside: the avenue carries on as a one-cell lane
-    if ((dx == 0 || dy == 0) && h > SEA) { t.flags = (t.flags & ~F_TREE) | F_FORCED | F_LANE; t.forced = M_ROAD; }
+  int dirBit = abs(dy) <= AVENUE_HALF ? (dx > 0 ? 1 : 2) : (dy > 0 ? 4 : 8);
+  if (d2 >= R * R) {                                     // outside (highways carry on from here)
+    if (avenue && h > SEA) {                             // ... or the avenue runs down to a port
+      const HwBlock &B = hwBlock(sgx, sgy);
+      int k = dirBit == 1 ? 0 : dirBit == 2 ? 1 : dirBit == 4 ? 2 : 3;
+      if ((B.portMask & dirBit) && max(abs(dx), abs(dy)) < B.portD[k]) {
+        t.flags = (t.flags & ~(F_TREE | F_LANE)) | F_FORCED; t.forced = M_ROAD;
+      }
+    }
     return d2 < (R + 24) * (R + 24);
   }
   int flat = flatGround(x, y, t, o);
   if (!settleGround(h, t, flat, d2, R, 12, 120)) {       // outskirts, waterfront or high ground
-    if (avenue && h > SEA) { t.flags = (t.flags & ~F_TREE) | F_FORCED; t.forced = M_ROAD; }
+    // the avenue runs on through the outskirts where a highway carries it on, or down to a port
+    const HwBlock &B = hwBlock(sgx, sgy);
+    if (avenue && h > SEA && ((B.mask | B.portMask) & dirBit)) {
+      t.flags = (t.flags & ~F_TREE) | F_FORCED; t.forced = M_ROAD;
+    }
     return true;
   }
   h = max(flat, SEA + 2);
-  t.flags = (t.flags & ~F_TREE) | F_FORCED;
+  t.flags = (t.flags & ~(F_TREE | F_LANE)) | F_FORCED;   // (no country-lane levelling in town)
   t.raw = h;
 
   int lx = dx + 7 * CITY_BLOCK, ly = dy + 7 * CITY_BLOCK;   // a whole number of blocks: avenues on block lines
@@ -529,10 +637,13 @@ bool applyCity(int x, int y, int &h, TerrainInfo &t, const Octaves &o) {
     if ((hash32(x, y) & 7) == 0) { h += 4; t.forced = M_FOREST; }
     return true;
   }
-  // The block holds one, two or four lots (downtown always splits, so towers stay slender).
-  // Each lot has one building standing back from the lot edges, so there's open ground between.
+  // The block holds one lot or two side by side (downtown always two), and each lot one building
+  // standing back from the lot edges, so there's open ground between them. Buildings are at least
+  // MIN_BUILDING cells across: chunky, like real towers, not slivers.
+  const int MIN_BUILDING = 6;
   int split = (b >> 4) & 3;
-  if (q < 100 && split == 0) split = 3;
+  if (split == 3) split = 1 + ((b >> 6) & 1);            // never four lots: they made needle-thin towers
+  if (q < 100 && split == 0) split = 1 + ((b >> 7) & 1);
   int lot0x = 0, lot1x = n, lot0y = 0, lot1y = n, part = 0, mid = n / 2;
   if (split & 1) { if (ix < mid) lot1x = mid; else { lot0x = mid; part |= 1; } }
   if (split & 2) { if (iy < mid) lot1y = mid; else { lot0y = mid; part |= 2; } }
@@ -541,17 +652,29 @@ bool applyCity(int x, int y, int &h, TerrainInfo &t, const Octaves &o) {
     if ((bt >> 24) & 1) { t.forced = M_GRASS; if ((hash32(x, y) & 7) == 0) { h += 4; t.forced = M_FOREST; } }
     return true;
   }
-  // footprint: 2..4 cells back from each lot edge (varied per side), at least 4 cells wide
-  int fx0 = lot0x + 2 + (bt & 3) % 3, fx1 = lot1x - 3 - ((bt >> 2) & 3) % 3;
-  int fy0 = lot0y + 2 + ((bt >> 4) & 3) % 3, fy1 = lot1y - 3 - ((bt >> 6) & 3) % 3;
-  if (fx1 - fx0 < 3) { fx0 = (lot0x + lot1x) / 2 - 2; fx1 = fx0 + 3; }
-  if (fy1 - fy0 < 3) { fy0 = (lot0y + lot1y) / 2 - 2; fy1 = fy0 + 3; }
-  if (ix < fx0 || ix > fx1 || iy < fy0 || iy > fy1) {    // the open ground around it
+  // footprint: back from each lot edge by 2..3 cells on a whole block side, 1..2 on a half-block
+  // side (varied per side)
+  int mxw = (lot1x - lot0x) < n ? 1 : 2, myw = (lot1y - lot0y) < n ? 1 : 2;
+  int fx0 = lot0x + mxw + (bt & 1), fx1 = lot1x - 1 - mxw - ((bt >> 2) & 1);
+  int fy0 = lot0y + myw + ((bt >> 4) & 1), fy1 = lot1y - 1 - myw - ((bt >> 6) & 1);
+  // keep clear of the boulevards: trim the footprint back to the corridor's edge (world dx/dy of
+  // a block cell i is blockStart + CITY_STREET + i - 7 blocks); a building left too thin goes
+  int bdx = lx - bx + CITY_STREET - 7 * CITY_BLOCK, bdy = ly - by + CITY_STREET - 7 * CITY_BLOCK;
+  bool gone = false;
+  for (int axis = 0; axis < 2; axis++) {
+    int &a0 = axis ? fy0 : fx0, &a1 = axis ? fy1 : fx1, off = axis ? bdy : bdx;
+    int w0 = a0 + off, w1 = a1 + off;                    // world offsets from the city centre
+    if (w1 < -BOULEVARD_HALF || w0 > BOULEVARD_HALF) continue;
+    if (w1 > BOULEVARD_HALF) a0 = BOULEVARD_HALF + 1 - off;
+    else if (w0 < -BOULEVARD_HALF) a1 = -BOULEVARD_HALF - 1 - off;
+    else gone = true;
+  }
+  if (gone || fx1 - fx0 + 1 < MIN_BUILDING || fy1 - fy0 + 1 < MIN_BUILDING ||
+      ix < fx0 || ix > fx1 || iy < fy0 || iy > fy1) {    // the open ground around it
     if (((bt >> 25) & 3) == 0) t.forced = M_GRASS;       // some lots have lawns
     return true;
   }
   int inset = min(min(ix - fx0, fx1 - ix), min(iy - fy0, fy1 - iy));   // 0 = the building's outer wall
-  inset = min(inset, ad - BOULEVARD_HALF - 1);           // a building cut back by a boulevard gets a wall there
   int small = min(fx1 - fx0, fy1 - fy0) + 1;            // narrowest side, cells
 
   // height: random within the ring's range, skewed so most are modest and a few soar
@@ -594,7 +717,7 @@ void applyVillage(int x, int y, int &h, TerrainInfo &t, const Octaves &o) {
   int flat = flatGround(x, y, t, o);
   if (!settleGround(h, t, flat, d2, R, 6, 110)) return;
   h = max(flat, SEA + 2);
-  t.flags = (t.flags & ~F_TREE) | F_FORCED;
+  t.flags = (t.flags & ~(F_TREE | F_LANE)) | F_FORCED;   // (no country-lane levelling in the village)
   t.raw = h;
   // Lanes every 8 cells with the odd street lamp; each 7x7 square between them has room for up
   // to two small cottages (about one on average) in big gardens, so houses stand well apart.
@@ -616,6 +739,138 @@ void applyVillage(int x, int y, int &h, TerrainInfo &t, const Octaves &o) {
   if ((hash32(x, y) % 14) == 0) { h += 2; t.forced = M_FOREST; }   // garden trees
 }
 
+// ---------- highways ----------
+// Every city's east and south avenues link to the next city that way (the same row or column of
+// 256-cell areas first, then the diagonals, then two areas away). A link is: straight out along
+// the avenue for up to HW_STRAIGHT cells (where bridges go), a connecting road, then straight into
+// the other city along its avenue. The connecting road winds through mountains and canyons like
+// a pass, and crosses lakes and sea on a causeway, so roads always lead somewhere. Avenues with
+// no link stop at the edge of town. The pieces touching each 256-cell area are worked out once
+// and cached.
+const int HW_STRAIGHT = 60, HW_WIGGLE = 11;
+HwBlock hwCache[6];
+int hwNext = 0;
+
+// The city that city (i, j)'s east (dir 0) or south (dir 1) highway goes to
+bool cityLink(int i, int j, int dir, int &ti, int &tj) {
+  static const int8_t E[4][2] = { { 1, 0 }, { 1, -1 }, { 1, 1 }, { 2, 0 } };
+  static const int8_t S[4][2] = { { 0, 1 }, { -1, 1 }, { 1, 1 }, { 0, 2 } };
+  int cx, cy, R;
+  for (int k = 0; k < 4; k++) {
+    int a = i + (dir ? S[k][0] : E[k][0]), b = j + (dir ? S[k][1] : E[k][1]);
+    if (cityParams(a, b, cx, cy, R)) { ti = a; tj = b; return true; }
+  }
+  return false;
+}
+
+static void hwAdd(HwBlock &B, int x0, int y0, int x1, int y1, bool wiggle, uint8_t phase) {
+  int m = (wiggle ? HW_WIGGLE : 0) + 4;                  // does it touch this area at all?
+  int bx0 = B.bx << 8, by0 = B.by << 8;
+  if (max(x0, x1) + m < bx0 || min(x0, x1) - m >= bx0 + 256 || max(y0, y1) + m < by0 || min(y0, y1) - m >= by0 + 256) return;
+  if (B.n >= HW_MAX_SEGS) return;
+  HwSeg &s = B.s[B.n++];
+  float dx = x1 - x0, dy = y1 - y0, L = sqrtf(dx * dx + dy * dy);
+  if (L < 1) L = 1;
+  s = { x0, y0, x1, y1, (int32_t)(dx / L * 16384), (int32_t)(dy / L * 16384), (int32_t)L, (uint8_t)wiggle, phase };
+}
+
+const HwBlock &hwBlock(int bx, int by) {
+  for (int k = 0; k < 6; k++)
+    if (hwCache[k].valid && hwCache[k].bx == bx && hwCache[k].by == by && hwCache[k].seed == worldSeed) return hwCache[k];
+  HwBlock &B = hwCache[hwNext];
+  hwNext = (hwNext + 1) % 6;
+  B.bx = bx; B.by = by; B.seed = worldSeed; B.n = 0; B.mask = 0; B.portMask = 0; B.valid = true;
+  for (int i = bx - 2; i <= bx + 1; i++)
+    for (int j = by - 2; j <= by + 1; j++) {
+      int cx, cy, R;
+      if (!cityParams(i, j, cx, cy, R)) continue;
+      for (int dir = 0; dir < 2; dir++) {
+        int ti, tj, tcx, tcy, tR;
+        if (!cityLink(i, j, dir, ti, tj)) continue;
+        cityParams(ti, tj, tcx, tcy, tR);
+        if (i == bx && j == by) B.mask |= dir ? 4 : 1;   // this area's city: east / south link out
+        if (ti == bx && tj == by) B.mask |= dir ? 8 : 2; // ... west / north link in
+        // leave along the avenue, connect, arrive along the other city's avenue
+        int ex = dir ? cx : cx + R, ey = dir ? cy + R : cy;
+        int nx = dir ? tcx : tcx - tR, ny = dir ? tcy - tR : tcy;
+        int gap = dir ? ny - ey : nx - ex;
+        uint8_t ph = hash2(i * 7 + dir, j * 13);
+        if (gap < 12) { hwAdd(B, ex, ey, nx, ny, false, ph); continue; }
+        int S = min(HW_STRAIGHT, gap / 3);
+        int p1x = dir ? ex : ex + S, p1y = dir ? ey + S : ey;
+        int p2x = dir ? nx : nx - S, p2y = dir ? ny - S : ny;
+        hwAdd(B, ex, ey, p1x, p1y, false, ph);
+        hwAdd(B, p1x, p1y, p2x, p2y, true, ph);
+        hwAdd(B, p2x, p2y, nx, ny, false, ph);
+      }
+    }
+  // This area's city: an avenue with no highway that meets open water just past the edge of town
+  // runs on down to the shore and ends in a port
+  int cx, cy, R;
+  if (cityParams(bx, by, cx, cy, R)) {
+    const int DX[4] = { 1, -1, 0, 0 }, DY[4] = { 0, 0, 1, -1 };
+    for (int k = 0; k < 4; k++) {
+      if (B.mask & (1 << k)) continue;
+      int wet = -1;
+      for (int d = R - 16; d <= R + 20; d += 2)
+        if (naturalRaw(cx + DX[k] * d, cy + DY[k] * d) < SEA) { wet = d; break; }
+      if (wet < 0) continue;
+      int open = 0;                                      // open water, not a pond
+      for (int d = wet + 3; d <= wet + 42; d += 3) if (naturalRaw(cx + DX[k] * d, cy + DY[k] * d) < SEA) open++;
+      if (open < 11) continue;
+      B.portMask |= 1 << k;
+      B.portD[k] = wet;
+    }
+  }
+  return B;
+}
+
+static inline bool mountainBiome(int b) { return b == B_MOUNTAINS || b == B_CANYON; }
+
+// Is world cell (x, y) on a highway? Marks it as road; a connecting road over water becomes a
+// causeway. Returns true if it is.
+bool applyHighway(int x, int y, int &h, TerrainInfo &t) {
+  const HwBlock &B = hwBlock(x >> 8, y >> 8);
+  for (int k = 0; k < B.n; k++) {
+    const HwSeg &s = B.s[k];
+    int m = s.wiggle ? HW_WIGGLE + 3 : 3;
+    if (x < min(s.x0, s.x1) - m || x > max(s.x0, s.x1) + m || y < min(s.y0, s.y1) - m || y > max(s.y0, s.y1) + m) continue;
+    int32_t rx = x - s.x0, ry = y - s.y0;
+    int32_t t8 = (rx * s.ux + ry * s.uy) >> 6;          // along, 1/256 cell
+    int32_t s8 = (ry * s.ux - rx * s.uy) >> 6;          // across (left +), 1/256 cell
+    if (t8 < -256 || t8 > (s.len << 8) + 256) continue;
+    int32_t w8 = 0, tol8 = 300;
+    if (s.wiggle) {
+      if (s8 > m * 256 || s8 < -m * 256) continue;
+      // how mountainous it is here (0..256): winding is only for mountains and canyons
+      int band, other, bw;
+      int px = s.x0 + ((s.ux * (t8 >> 8)) >> 14), py = s.y0 + ((s.uy * (t8 >> 8)) >> 14);
+      biomeAt(px, py, band, other, bw);
+      int mt = (mountainBiome(biomeOrder[band]) ? 256 - bw : 0) + (other >= 0 && mountainBiome(biomeOrder[other]) ? bw : 0);
+      if (mt > 0) {
+        int amp = (HW_WIGGLE * 256 * mt) >> 8;          // 1/256 cell
+        int ta = clampi((t8 >> 8) * 128 / max(1, (int)s.len), 0, 128);   // fade in and out at the ends
+        int taper = (sin8[(uint8_t)ta] - 128) * 2;      // 0..254
+        uint8_t ph = (uint8_t)((t8 >> 6) + s.phase);    // a bend every 64 cells
+        w8 = ((amp * (sin8[ph] - 128)) >> 7) * taper >> 8;
+        int slope = abs(sin8[(uint8_t)(ph + 64)] - 128); // steeper bits of the bend need a wider band
+        tol8 = 300 + ((slope * amp) >> 7) * 25 / 256;
+      }
+    }
+    if (abs(s8 - w8) > tol8) continue;
+    if (t.raw < SEA) {                                   // water
+      if (!s.wiggle) return false;                       // straight out of town: a bridge goes here
+      h = SEA + 2; t.raw = h;                            // a causeway
+      t.flags = (t.flags & ~(F_TREE | F_LANE)) | F_FORCED; t.forced = M_ROAD;
+      return true;
+    }
+    t.flags = (t.flags & ~F_TREE) | F_FORCED | F_LANE;
+    t.forced = M_ROAD;
+    return true;
+  }
+  return false;
+}
+
 void applyTown(int x, int y, int &h, TerrainInfo &t, const Octaves &o) {
   if (!applyCity(x, y, h, t, o)) applyVillage(x, y, h, t, o);
 }
@@ -632,7 +887,10 @@ void gradeRoad(int x, int y, int &h, TerrainInfo &t, const Octaves &o) {
   int excess = h - grade;
   if (excess > 22) { t.flags &= ~(F_FORCED | F_LANE); return; }   // inside the tunnel: just hillside
   if (excess > 16) { t.forced = M_TUNNEL; return; }                // the tunnel mouth (a dark face)
-  if (excess > -12 && h > SEA) { h = grade; t.raw = h; }           // cutting or embankment
+  // a road may sit up to 5 above its level (following the ground); only higher ground is cut,
+  // so cuttings are shallow - on the highways in mountains the road winds round instead
+  if (excess > 5) { h = grade + 5; t.raw = h; }                    // shallow cutting
+  else if (excess < 0 && excess > -12 && h > SEA) { h = grade; t.raw = h; }   // embankment
 }
 
 // Which biome band a cell is in, and how much of the neighbouring band blends in (0..128)
@@ -661,6 +919,27 @@ void biomeAt(int x, int y, int &band, int &other, int &w) {
   w = (w * w * (768 - 2 * w)) >> 16;                     // smoothstep across the whole border zone
 }
 
+// The natural height of a cell (biomes only: no towns, roads or water levelling), for looking
+// ahead from inside terrain() without going round in circles. Leaves terrain()'s globals as it
+// found them.
+int naturalRaw(int x, int y) {
+  int sTer = terraceK, sOth = blendOther, sW = blendW;
+  Octaves o;
+  o.a = bigField(x, y, 6, 0, 2); o.b = field(x, y, 5, 1); o.c = field(x, y, 4, 2);
+  o.d = field(x, y, 3, 3); o.e = field(x, y, 2, 4);
+  int band, other, w;
+  biomeAt(x, y, band, other, w);
+  TerrainInfo t = { biomeOrder[band], 0, 0, 0 };
+  terraceK = clampi(2 * (256 - w) - 256, 0, 256);
+  int h = biomeHeight(t.biome, x, y, o, t, false);
+  if (other >= 0 && w > 0) {
+    terraceK = clampi(2 * w - 256, 0, 256);
+    h = (h * (256 - w) + biomeHeight(biomeOrder[other], x, y, o, t, false) * w) >> 8;
+  }
+  terraceK = sTer; blendOther = sOth; blendW = sW;
+  return h;
+}
+
 // Height (0..250) of world cell (x, y), water already levelled to SEA. Fills info if given.
 int terrain(int x, int y, TerrainInfo *info) {
   Octaves o;
@@ -684,6 +963,7 @@ int terrain(int x, int y, TerrainInfo *info) {
   blendW = w;
   t.raw = h;
   applyTown(x, y, h, t, o);
+  applyHighway(x, y, h, t);
   if (t.flags & F_LANE) gradeRoad(x, y, h, t, o);
   h = clampi(h, 0, 250);
   if (!(t.flags & F_FORCED)) t.raw = h;
@@ -764,7 +1044,7 @@ static inline bool inMap(int x, int y) { return x >= mapOX && x < mapOX + MAP_N 
 // ---------- day and night ----------
 // timeOfDay 0..1 (0 = midnight, 0.5 = noon). The sun's height drives everything: sky colours,
 // the haze that distant ground fades into, how lit the ground is, and when town lights come on.
-float timeOfDay = START_TIME;
+float timeOfDay = DISPLAY_TUNE ? 0.93f : START_TIME;   // (display tuning: always night)
 int dayCount = 0;               // days flown so far
 float moonPhase = 0.5f, moonPhase0 = 0;   // moon phase now (0 new .. 0.5 full .. 1) and at boot
 float sunE = 0;                 // sun elevation, -1..1
@@ -777,7 +1057,7 @@ uint8_t skyGrad[SKY_STEPS][3];  // sky colour (8-bit RGB) by quarter rows above 
 int planeShade = 256;           // light on the plane
 
 void updateDayLight() {
-  float rate = 1.0f / (DAY_SECONDS * 1000.0f / FRAME_MS);
+  float rate = DISPLAY_TUNE ? 0 : 1.0f / (DAY_SECONDS * 1000.0f / FRAME_MS);   // (tuning: stay at night)
   if (sunE < -0.15f) rate *= 2;                          // short nights
   timeOfDay += rate;
   if (timeOfDay >= 1) { timeOfDay -= 1; dayCount++; }
@@ -954,16 +1234,19 @@ const Prim JET_P[] = {
 };
 
 #define NPTS(a) (uint8_t)(sizeof(a) / sizeof(a[0]))
+// Speed, cruising height and camera are scaled with the plane (PS), so the world looks bigger
+#define PS PLANE_SCALE
 const PlaneDef PLANES[3] = {
   //  name    model                         prims                 cols     tipL tipR strobe
   //  speed  maxTurn bank/turn maxBank clrMid clrMin camBack camUp  spd agi alt
   { "CUB",   CUB_V,   NPTS(CUB_V),   CUB_P,   NPTS(CUB_P),   CUB_C,   33, 34, 19,
-    0.45f, 0.020f, 30, 0.6f,  24, 10, 14, 12,  2, 3, 2, TRICK_NONE },
+    0.45f * PS, 0.020f, 30, 0.6f,  24, 10, 14 * PS, 12 * PS,  2, 3, 2, TRICK_NONE },
   { "RACER", RACER_V, NPTS(RACER_V), RACER_P, NPTS(RACER_P), RACER_C, 27, 28, 21,
-    0.62f, 0.030f, 42, 0.95f, 16,  8, 14, 10,  4, 5, 1, TRICK_LOOP },
+    0.62f * PS, 0.030f, 42, 0.95f, 16,  8, 14 * PS, 10 * PS,  4, 5, 1, TRICK_LOOP },
   { "JET",   JET_V,   NPTS(JET_V),   JET_P,   NPTS(JET_P),   JET_C,   31, 32, 25,
-    0.75f, 0.014f, 38, 0.5f,  50, 26, 17, 15,  5, 2, 5, TRICK_ROLL },
+    0.75f * PS, 0.014f, 38, 0.5f,  50, 26, 17 * PS, 15 * PS,  5, 2, 5, TRICK_ROLL },
 };
+#undef PS
 const PlaneDef *PL = &PLANES[0];
 
 // ---------- autopilot ----------
@@ -1039,7 +1322,7 @@ void updateCamera() {
 // following use, so the camera stays steady and the plane visibly flies round on screen.
 // Both figures only ever go up from the path, so the terrain clearance still holds.
 const int LOOP_FRAMES = 100, ROLL_FRAMES = 72;
-const float LOOP_R = 8, ROLL_R = 3;                      // cells
+const float LOOP_R = 8 * PLANE_SCALE, ROLL_R = 3 * PLANE_SCALE;   // cells (scaled with the plane)
 const int LINEUP_MAX = 150;                              // give up lining up after 5 s
 
 void scheduleTrick(int minF, int maxF) { nextTrick = tick + minF + esp_random() % (maxF - minF); }
@@ -1064,8 +1347,8 @@ void updateTrick() {
   }
   bool isLoop = PL->trick == TRICK_LOOP;
   int len = isLoop ? LOOP_FRAMES : ROLL_FRAMES;
-  if (isLoop) { trickCamBack = 8; trickCamLift = 16; }     // pull back and up to frame the loop
-  else      { trickCamBack = 3; trickCamLift = 3; }
+  if (isLoop) { trickCamBack = 8 * PLANE_SCALE; trickCamLift = 16 * PLANE_SCALE; }   // pull back and up to frame the loop
+  else      { trickCamBack = 3 * PLANE_SCALE; trickCamLift = 3 * PLANE_SCALE; }
   trickFrame++;
   if (trickState == TS_LINEUP) {
     if (trickFrame > LINEUP_MAX) { trickState = TS_IDLE; scheduleTrick(150, 450); return; }
@@ -1156,11 +1439,16 @@ void updateFlight() {
   // Feed-forward: never climb slower than what clears the worst obstacle ahead (with a margin),
   // so the plane is above a tower's roof well before it gets there rather than lagging behind.
   float ff = needRate / 256.0f * 1.5f;
-  if (needRate > 0 && ff > wantClimb) wantClimb = min(ff, maxClimb);
-  climb += (wantClimb - climb) * (ff > 0.15f ? 0.12f : 0.06f);
+  // If even the normal maximum climb won't clear it (a tower that came into the path late, in a
+  // turn), pull up hard rather than clip the roof: a brief steep climb looks far better.
+  bool emergency = ff > maxClimb;
+  if (needRate > 0 && ff > wantClimb) wantClimb = min(ff, emergency ? maxClimb * 1.5f : maxClimb);
+  climb += (wantClimb - climb) * (emergency ? 0.15f : ff > 0.15f ? 0.12f : 0.06f);
   planeAlt += climb;
-  int under = groundAt(planeX, planeY);
-  if (planeAlt < under + 6) planeAlt += (under + 6 - planeAlt) * 0.3f;   // soft floor (last resort)
+  // soft floor (last resort), under the body and both wingtips
+  int32_t wtx = (int32_t)(sh * 3 * PLANE_SCALE * 256), wty = (int32_t)(-ch * 3 * PLANE_SCALE * 256);
+  int under = max(groundAt(planeX, planeY), max(groundAt(planeX + wtx, planeY + wty), groundAt(planeX - wtx, planeY - wty)));
+  if (planeAlt < under + 6) planeAlt += (under + 6 - planeAlt) * 0.3f;
 
   // Steering: wander, lean away from the higher side ahead, and head for a city if we have one
   int hl = groundAhead(cosf(heading + 0.5f), sinf(heading + 0.5f), 30);
@@ -1519,6 +1807,7 @@ int numSteps = 0;
 int32_t zTab[MAX_STEPS];      // distance, 8.8 cells
 int32_t invTab[MAX_STEPS];    // KY * 256 / z
 uint8_t fogTab[MAX_STEPS];    // 0..15
+uint8_t fogQ[MAX_STEPS];      // the same in 1/16 steps (0..240), for dithering between levels
 uint8_t zbTab[MAX_STEPS];     // depth for the z-buffer (2 per cell)
 int revealSteps = 0;          // grows at boot so the world fades in from the plane outwards
 const int CRISP_STEP = 16;    // height steps between neighbouring cells bigger than this stay sharp
@@ -1532,6 +1821,7 @@ void buildRenderTables() {
     invTab[numSteps] = (int32_t)(KY * 256 / z);
     float t = z / ZFAR;
     fogTab[numSteps] = (uint8_t)clampi((int)((1 - t) / (1 - FOG_START) * 15 + 0.5f), 0, 15);
+    fogQ[numSteps] = (uint8_t)clampi((int)((1 - t) / (1 - FOG_START) * 15 * 16), 0, 240);
     zbTab[numSteps] = (uint8_t)min(254, (int)(z * 2));
     numSteps++;
     z += 0.12f + z * 0.02f;
@@ -1547,8 +1837,9 @@ float pbCos = 1, pbSin = 0, pPitch = 0, pFX = 1, pFY = 0;   // plane attitude, o
 
 static inline bool inShadow(int32_t X, int32_t Y) {
   int32_t dx = ((X - shX) << 8) >> 8, dy = ((Y - shY) << 8) >> 8;    // wrap to +-128 cells
-  if (dx > (5 << 16) || dx < -(5 << 16) || dy > (5 << 16) || dy < -(5 << 16)) return false;
-  int32_t rx = dx >> 8, ry = dy >> 8;                                 // 8.8 cells
+  if (dx > (4 << 16) || dx < -(4 << 16) || dy > (4 << 16) || dy < -(4 << 16)) return false;
+  // 8.8 cells, divided by PLANE_SCALE so the footprint below is in model cells
+  int32_t rx = ((dx >> 8) * SHADOW_INV_PS) >> 8, ry = ((dy >> 8) * SHADOW_INV_PS) >> 8;
   int32_t f = (rx * shFX + ry * shFY) >> 14;                          // along the plane
   int32_t r = (rx * shFY - ry * shFX) >> 14;                          // across (right +)
   if (r < 0) r = -r;
@@ -1575,12 +1866,15 @@ void renderTerrain() {
 
   for (int s = 0; s < steps && done < W; s++) {
     int32_t z = zTab[s], inv = invTab[s];
-    const uint16_t *pal = fogPal[fogTab[s]];
+    // haze: dithered between the two nearest of the 16 levels, so there are no bands at fixed
+    // distances (they showed at night as green/blue stripes moving with the plane)
+    int fq = fogQ[s], flo = fq >> 4, ffr = fq & 15;
+    const uint16_t *palLo = fogPal[flo], *palHi = fogPal[min(15, flo + 1)];
     uint8_t zbv = zbTab[s];
     const uint8_t *bay = BAYER[s & 3];
     bool smoothStep = z < (SMOOTH_DIST << 8);       // beyond this a cell is under a pixel wide
     int32_t ox = cX + ((fX * z) >> 6), oy = cY + ((fY * z) >> 6);
-    int32_t lw = (z * 3) >> 2;                      // half width = z * TAN_HALF_FOV
+    int32_t lw = (z * TAN_HALF_FOV_Q8) >> 8;        // half width = z * TAN_HALF_FOV
     int32_t hx = (rX * lw) >> 6, hy = (rY * lw) >> 6;
     int32_t X = ox - hx, Y = oy - hy;
     int32_t dX = hx >> 5, dY = hy >> 5;             // full width / 64 columns
@@ -1598,17 +1892,24 @@ void renderTerrain() {
       int hi = max(max(h00, h10), max(h01, h11)), lo = min(min(h00, h10), min(h01, h11));
       int h16;
       uint8_t c;
-      // (a cell next to a building is a step of 10+ height units, so it's crisp too; natural
-      // slopes up to CRISP_STEP per cell stay smooth ramps rather than turning into stair-step walls)
-      if (hi - lo > CRISP_STEP || !smoothStep || cmap[my0 | mx] >= (M_ROOF << 3)) {   // sharp step, building (square
-                                                     // edges), or far away: no smoothing
+      // No smoothing for a sharp step, far away, or anywhere touching a building: any of the four
+      // cells being a building keeps roofs flat and walls square (smoothing used to ramp a roof
+      // edge down to the pavement beside it whenever the step was small, e.g. low-rise buildings).
+      // Natural slopes up to CRISP_STEP per cell stay smooth rather than turning into stair steps.
+      const uint8_t BLD = M_ROOF << 3;
+      uint8_t c00 = cmap[my0 | mx], c10 = 0, c01 = 0, c11 = 0;
+      bool crisp = hi - lo > CRISP_STEP || !smoothStep || c00 >= BLD;
+      if (!crisp) {
+        c10 = cmap[my0 | mx1]; c01 = cmap[my1 | mx]; c11 = cmap[my1 | mx1];
+        crisp = c10 >= BLD || c01 >= BLD || c11 >= BLD;
+      }
+      if (crisp) {
         h16 = h00 << 4;
-        c = cmap[my0 | mx];
+        c = c00;
       } else {
         int fx = (X >> 8) & 255, fy = (Y >> 8) & 255;
         int top = (h00 << 8) + (h10 - h00) * fx, bot = (h01 << 8) + (h11 - h01) * fx;
         h16 = ((top << 8) + (bot - top) * fy) >> 12;
-        uint8_t c00 = cmap[my0 | mx], c10 = cmap[my0 | mx1], c01 = cmap[my1 | mx], c11 = cmap[my1 | mx1];
         // shading: bilinear light, dithered between its levels
         int lt = ((c00 & 7) << 8) + ((c10 & 7) - (c00 & 7)) * fx;
         int lb = ((c01 & 7) << 8) + ((c11 & 7) - (c01 & 7)) * fx;
@@ -1637,7 +1938,7 @@ void renderTerrain() {
         if ((((mx * 29) ^ (my * 71)) + (tick >> 1) & 127) == 0) l = 7;
         c = (c & 0xF8) | l;
       }
-      uint16_t col = pal[c];
+      uint16_t col = (bay[(i + 1) & 3] < ffr ? palHi : palLo)[c];
       if (shadowOn && inShadow(X, Y)) col = blend565(col, 0, 0, 0, shadowK);
       int y0 = y < 0 ? 0 : y;
       uint16_t *p = fb + y0 * W + i;
@@ -1685,13 +1986,37 @@ static inline float bridgeLength(const Bridge &b) { return (float)(abs(b.x1 - b.
 // Highest point of a bridge (tower tops), in height units
 float bridgeTop(const Bridge &b) {
   float L = bridgeLength(b);
-  return L >= SUSPENSION_MIN ? b.deck + 40 + L * 0.45f : b.deck + 3;
+  return L >= SUSPENSION_MIN ? b.deck + 20 + L * 0.3f : b.deck + 3;   // (shorter towers: they looked like pale pillars)
 }
+
+// Ports (see drawPorts): found by the same avenue scan as bridges
+const int MAX_PORTS = 6;
+const int PORT_PIER = 24, PORT_CRANE = 34;               // pier length (cells), crane height above the sea
+Port ports[MAX_PORTS];
+
+// Boats (see updateBoats / drawBoats)
+const int MAX_BOATS = 1;                                 // one at a time
+const float BOAT_MAST = 12;                              // tallest part above the sea (a yacht's mast)
+Boat boats[MAX_BOATS];
 
 // Height the plane must clear for any bridge on its path in the next `look` cells (0 if none):
 // the whole bridge counts as tall as its towers, so the plane climbs over cables and all.
+// Port cranes and boats' masts count too.
 int bridgeAhead(float px, float py, float ch, float sh, float look) {
   int need = 0;
+  for (int i = 0; i < MAX_BOATS; i++) {
+    if (!boats[i].used) continue;
+    float dx = boats[i].x - px, dy = boats[i].y - py;
+    float along = dx * ch + dy * sh, across = dx * sh - dy * ch;
+    if (along > -8 && along < look + 8 && fabsf(across) < 10) need = max(need, (int)(SEA + BOAT_MAST + 4));
+  }
+  for (int i = 0; i < MAX_PORTS; i++) {
+    const Port &p = ports[i];
+    if (!p.used) continue;
+    float dx = p.x + p.dx * PORT_PIER * 0.6f - px, dy = p.y + p.dy * PORT_PIER * 0.6f - py;
+    float along = dx * ch + dy * sh, across = dx * sh - dy * ch;
+    if (along > -12 && along < look + 12 && fabsf(across) < 22) need = max(need, SEA + PORT_CRANE + 4);
+  }
   for (int i = 0; i < MAX_BRIDGES; i++) {
     const Bridge &b = bridges[i];
     if (!b.used) continue;
@@ -1738,6 +2063,21 @@ static inline bool waterCell(int x, int y, int &h) {
   return ti.raw < SEA;
 }
 
+void addPort(int x, int y, int dx, int dy, uint8_t style) {
+  for (int i = 0; i < MAX_PORTS; i++) if (ports[i].used && ports[i].x == x && ports[i].y == y) return;
+  int slot = -1;
+  for (int i = 0; i < MAX_PORTS; i++) if (!ports[i].used) { slot = i; break; }
+  if (slot < 0) {                                        // replace the one furthest from the camera
+    long far = -1;
+    for (int i = 0; i < MAX_PORTS; i++) {
+      long ex = ports[i].x - (camX >> 8), ey = ports[i].y - (camY >> 8), e = ex * ex + ey * ey;
+      if (e > far) { far = e; slot = i; }
+    }
+  }
+  ports[slot] = { x, y, (int8_t)dx, (int8_t)dy, true, style };
+  Serial.println(">> port");
+}
+
 void addBridge(int x0, int y0, int x1, int y1, int deck, uint8_t style, int rampA, int landA, int rampB, int landB) {
   for (int i = 0; i < MAX_BRIDGES; i++)              // already known?
     if (bridges[i].used && bridges[i].x0 == x0 && bridges[i].y0 == y0 && bridges[i].x1 == x1 && bridges[i].y1 == y1) return;
@@ -1776,6 +2116,16 @@ void scanBridges() {
       while (checkedMask[slot] & (1 << k)) k++;
       checkedMask[slot] |= 1 << k;
       const int DX[4] = { 1, -1, 0, 0 }, DY[4] = { 0, 0, 1, -1 };
+      const HwBlock &HB = hwBlock(gx, gy);
+      bool linked = HB.mask & (1 << k);                 // does a highway carry this avenue on?
+      if (!linked) {                                    // no: it may run down to a port
+        if (HB.portMask & (1 << k)) {
+          int d = HB.portD[k] - 1;
+          while (d > R / 2) { int hh; if (!waterCell(cx + DX[k] * d, cy + DY[k] * d, hh)) break; d--; }   // the real shore
+          addPort(cx + DX[k] * d, cy + DY[k] * d, DX[k], DY[k], hash2(gx * 3, gy * 5) & 1);
+        }
+        return;
+      }
       int d, start = -1, end = -1, h, hs = -1, he = 0;
       for (d = R / 2; d < R + 50; d++) {                // land first, then the first water
         bool wet = waterCell(cx + DX[k] * d, cy + DY[k] * d, h);
@@ -1954,7 +2304,7 @@ void drawBridges() {
         float sx = px * HW * side, sy = py * HW * side;
         for (int tw = 0; tw < 2; tw++) {
           float t = tw ? tb : ta;
-          zPost(x0 + ux * t + sx, y0 + uy * t + sy, SEA, top, 0.8f, towerCol);
+          zPost(x0 + ux * t + sx, y0 + uy * t + sy, SEA, top, 1.2f, towerCol);
         }
         // main cable: deck end -> tower top -> sag -> tower top -> deck end
         const int NC = 10;
@@ -1985,6 +2335,184 @@ void drawBridges() {
         for (int side = -1; side <= 1; side += 2)
           zDot(zProject(x0 + ux * t + px * HW * side, y0 + uy * t + py * HW * side, deck + 2), rgb(255, 170, 60));
   }
+}
+
+// A depth-tested box: centre (cx, cy), long axis (ux, uy) with half-length a, half-width b,
+// from height h0 to h1. Top and the two pairs of sides get their own colours (simple lighting).
+void zBox(float cx, float cy, float ux, float uy, float a, float b, float h0, float h1,
+          uint16_t top, uint16_t sideA, uint16_t sideB) {
+  float px = -uy, py = ux;
+  ScreenPtZ lo[4], hi[4];
+  for (int k = 0; k < 4; k++) {
+    float sa = (k == 0 || k == 3) ? a : -a, sb = (k < 2) ? b : -b;
+    float x = cx + ux * sa + px * sb, y = cy + uy * sa + py * sb;
+    lo[k] = zProject(x, y, h0); hi[k] = zProject(x, y, h1);
+  }
+  zQuad(hi[0], hi[1], hi[2], hi[3], top);
+  zQuad(lo[0], lo[3], hi[3], hi[0], sideA); zQuad(lo[1], lo[2], hi[2], hi[1], sideA);   // ends
+  zQuad(lo[0], lo[1], hi[1], hi[0], sideB); zQuad(lo[3], lo[2], hi[2], hi[3], sideB);   // long sides
+}
+
+// Boats: rare, and only on big open water: at most one every couple of minutes. Every 15 s (once
+// that time is up), a spot well ahead of the plane is tried; it has to be water across a square ~50 cells wide (checked in the map), so boats turn
+// up out at sea and on large lakes, never in ponds or rivers. Each cruises slowly, steering
+// away from any shore ahead, and is dropped once it's behind the camera or far away.
+uint32_t nextBoatTry = 1800;                             // first chance after a minute
+
+static inline bool waterAt(float x, float y) {
+  int ix = (int)x, iy = (int)y;
+  if (!inMap(ix, iy)) return false;
+  return MAT_WATER[cmap[((iy & 255) << 8) | (ix & 255)] >> 3];
+}
+
+void updateBoats() {
+  for (int i = 0; i < MAX_BOATS; i++) {
+    Boat &b = boats[i];
+    if (!b.used) continue;
+    float ch = cosf(b.hd), sh = sinf(b.hd);
+    // steer away from land ahead (look 12 cells ahead and to each side; turn towards open water)
+    if (!waterAt(b.x + ch * 12, b.y + sh * 12)) {
+      bool l = waterAt(b.x + cosf(b.hd + 0.8f) * 12, b.y + sinf(b.hd + 0.8f) * 12);
+      b.hd += l ? 0.02f : -0.02f;
+    }
+    b.x += ch * b.speed; b.y += sh * b.speed;
+    float dx = b.x - camX / 256.0f, dy = b.y - camY / 256.0f;
+    if (dx * camFX + dy * camFY < -15 || dx * dx + dy * dy > 220.0f * 220.0f || !inMap((int)b.x, (int)b.y)) b.used = false;
+  }
+  if (tick < nextBoatTry) return;
+  nextBoatTry = tick + 450;                              // try again in 15 s
+  int slot = -1;
+  for (int i = 0; i < MAX_BOATS; i++) if (!boats[i].used) { slot = i; break; }
+  if (slot < 0 || (esp_random() & 3) == 0) return;      // (and not every time: they're rare)
+  float ch = cosf(heading), sh = sinf(heading);
+  float d = 70 + esp_random() % 60, off = (float)((int)(esp_random() % 100) - 50);
+  float bx = planeX / 256.0f + ch * d + sh * off, by = planeY / 256.0f + sh * d - ch * off;
+  for (int j = -24; j <= 24; j += 8)                     // open water all round?
+    for (int i = -24; i <= 24; i += 8)
+      if (!waterAt(bx + i, by + j)) return;
+  Boat &b = boats[slot];
+  b.x = bx; b.y = by; b.used = true;
+  nextBoatTry = tick + 3600 + esp_random() % 1800;       // the next one no sooner than 2-3 minutes
+  b.kind = esp_random() % 3;
+  b.hd = (esp_random() % 628) / 100.0f;
+  b.speed = b.kind == 1 ? 0.10f : b.kind == 0 ? 0.06f : 0.04f;   // launch, yacht, trawler
+  Serial.println(b.kind == 0 ? ">> a yacht" : b.kind == 1 ? ">> a motor launch" : ">> a fishing boat");
+}
+
+void drawBoats() {
+  float cxw = camX / 256.0f, cyw = camY / 256.0f;
+  bool night = dl.glow > 128;
+  for (int i = 0; i < MAX_BOATS; i++) {
+    const Boat &b = boats[i];
+    if (!b.used) continue;
+    float mx = b.x - cxw, my = b.y - cyw, dist = sqrtf(mx * mx + my * my);
+    if (dist > ZFAR || mx * camFX + my * camFY < 2) continue;
+    float ux = cosf(b.hd), uy = sinf(b.hd), px = -uy, py = ux;
+    // wake: a faint white V spreading out behind, longer for faster boats
+    float wl = b.speed * 220, ww = wl * 0.35f;
+    for (int s = -1; s <= 1; s += 2) {
+      float sx0, sy0, z0, sx1, sy1, z1;
+      if (project((int32_t)((b.x - ux * 3) * 256), (int32_t)((b.y - uy * 3) * 256), SEA, sx0, sy0, z0) &&
+          project((int32_t)((b.x - ux * (3 + wl) + px * ww * s) * 256), (int32_t)((b.y - uy * (3 + wl) + py * ww * s) * 256), SEA, sx1, sy1, z1))
+        blendLine(sx0, sy0, sx1, sy1, 235, 240, 245, 110);
+    }
+    uint16_t white = worldCol(235, 235, 230, dist), whiteB = worldCol(185, 185, 180, dist);
+    if (b.kind == 0) {                                   // yacht: slim white hull, mast and sail
+      zBox(b.x, b.y, ux, uy, 3.5f, 1.0f, SEA - 0.5f, SEA + 2, worldCol(200, 190, 170, dist), white, whiteB);
+      zPost(b.x + ux * 0.5f, b.y + uy * 0.5f, SEA + 2, SEA + BOAT_MAST, 0.15f, worldCol(150, 150, 150, dist));
+      ScreenPtZ top = zProject(b.x + ux * 0.5f, b.y + uy * 0.5f, SEA + BOAT_MAST - 0.5f);
+      ScreenPtZ foot = zProject(b.x + ux * 0.5f, b.y + uy * 0.5f, SEA + 2.5f);
+      ScreenPtZ boom = zProject(b.x - ux * 2.8f, b.y - uy * 2.8f, SEA + 2.5f);
+      zTri(top, foot, boom, worldCol(245, 245, 240, dist));
+      ScreenPtZ jib = zProject(b.x + ux * 3.2f, b.y + uy * 3.2f, SEA + 2.2f);
+      zTri(top, foot, jib, worldCol(225, 225, 220, dist));
+    } else if (b.kind == 1) {                            // motor launch: white hull, blue cabin
+      zBox(b.x, b.y, ux, uy, 3.0f, 1.2f, SEA - 0.5f, SEA + 2.5f, worldCol(215, 210, 200, dist), white, whiteB);
+      zBox(b.x - ux * 0.5f, b.y - uy * 0.5f, ux, uy, 1.3f, 0.9f, SEA + 2.5f, SEA + 5, white, worldCol(70, 100, 150, dist), worldCol(60, 85, 130, dist));
+    } else {                                             // fishing boat: red hull, white wheelhouse, gantry
+      zBox(b.x, b.y, ux, uy, 3.5f, 1.4f, SEA - 0.5f, SEA + 3, worldCol(120, 110, 95, dist), worldCol(170, 45, 35, dist), worldCol(135, 35, 28, dist));
+      zBox(b.x + ux * 1.4f, b.y + uy * 1.4f, ux, uy, 1.0f, 1.0f, SEA + 3, SEA + 7, white, whiteB, white);
+      zPost(b.x - ux * 2.8f, b.y - uy * 2.8f, SEA + 3, SEA + 9, 0.15f, worldCol(60, 60, 65, dist));
+    }
+    if (night) {                                         // masthead / cabin light, red and green sides
+      float lh = b.kind == 0 ? SEA + BOAT_MAST : b.kind == 1 ? SEA + 5.5f : SEA + 7.5f;
+      zDot(zProject(b.x, b.y, lh), rgb(255, 245, 210));
+      zDot(zProject(b.x + ux * 2 - px * 1.2f, b.y + uy * 2 - py * 1.2f, SEA + 2.5f), rgb(255, 40, 30));
+      zDot(zProject(b.x + ux * 2 + px * 1.2f, b.y + uy * 2 + py * 1.2f, SEA + 2.5f), rgb(40, 255, 80));
+    }
+  }
+}
+
+// Ports: a concrete pier out from the end of the avenue with a T-head, a crane on the end, and a
+// ship moored alongside with a deck house, a funnel and a couple of containers. Lit at night.
+void drawPorts() {
+  float cxw = (camX >> 8), cyw = (camY >> 8);
+  bool night = dl.glow > 128;
+  for (int i = 0; i < MAX_PORTS; i++) {
+    const Port &pt = ports[i];
+    if (!pt.used) continue;
+    float ux = pt.dx, uy = pt.dy, px = -uy, py = ux;
+    float sx = pt.x + 0.5f, sy = pt.y + 0.5f;
+    float mx = sx + ux * PORT_PIER * 0.5f - cxw, my = sy + uy * PORT_PIER * 0.5f - cyw;
+    float dist = sqrtf(mx * mx + my * my);
+    if (dist > ZFAR + 30 || mx * camFX + my * camFY < -30) continue;
+    const float deckH = SEA + 4;
+    uint16_t pierTop = worldCol(150, 145, 135, dist), pierA = worldCol(105, 100, 95, dist), pierB = worldCol(85, 82, 78, dist);
+    // the pier and its T-head
+    zBox(sx + ux * PORT_PIER * 0.5f, sy + uy * PORT_PIER * 0.5f, ux, uy, PORT_PIER * 0.5f, 2, SEA - 2, deckH, pierTop, pierA, pierB);
+    zBox(sx + ux * (PORT_PIER - 2), sy + uy * (PORT_PIER - 2), ux, uy, 2, 8, SEA - 2, deckH, pierTop, pierA, pierB);
+    // the crane: two legs, a jib out over the water and a hook cable
+    float kx = sx + ux * (PORT_PIER - 2) - px * 5, ky = sy + uy * (PORT_PIER - 2) - py * 5;
+    uint16_t craneCol = pt.style ? worldCol(225, 125, 40, dist) : worldCol(210, 190, 60, dist);
+    const float top = SEA + PORT_CRANE;
+    zPost(kx - ux * 1.2f, ky - uy * 1.2f, deckH, top, 0.4f, craneCol);
+    zPost(kx + ux * 1.2f, ky + uy * 1.2f, deckH, top, 0.4f, craneCol);
+    ScreenPtZ jibA = zProject(kx - ux * 4, ky - uy * 4, top), jibB = zProject(kx + ux * 12 + px * 6, ky + uy * 12 + py * 6, top);
+    zLine(jibA, jibB, craneCol);
+    zLine(zProject(kx + ux * 9 + px * 5, ky + uy * 9 + py * 5, top), zProject(kx + ux * 9 + px * 5, ky + uy * 9 + py * 5, SEA + 10), worldCol(90, 90, 95, dist));
+    // the ship alongside, on the other side of the pier from the crane
+    float hx = sx + ux * PORT_PIER * 0.55f + px * 7, hy = sy + uy * PORT_PIER * 0.55f + py * 7;
+    uint16_t hullTop = worldCol(120, 115, 105, dist);
+    uint16_t hullA = pt.style ? worldCol(40, 60, 110, dist) : worldCol(150, 40, 35, dist);
+    uint16_t hullB = pt.style ? worldCol(30, 45, 85, dist) : worldCol(115, 30, 28, dist);
+    zBox(hx, hy, ux, uy, 9, 2.5f, SEA - 1, SEA + 5, hullTop, hullA, hullB);
+    uint16_t white = worldCol(235, 235, 230, dist), whiteB = worldCol(190, 190, 185, dist);
+    zBox(hx - ux * 5.5f, hy - uy * 5.5f, ux, uy, 2, 2, SEA + 5, SEA + 11, white, whiteB, white);   // deck house
+    zPost(hx - ux * 5.5f, hy - uy * 5.5f, SEA + 11, SEA + 15, 0.6f, pt.style ? worldCol(200, 40, 35, dist) : worldCol(30, 30, 35, dist));
+    zBox(hx + ux * 1.5f, hy + uy * 1.5f, ux, uy, 1.6f, 1.8f, SEA + 5, SEA + 8, worldCol(60, 110, 190, dist), worldCol(45, 85, 150, dist), worldCol(50, 95, 165, dist));
+    zBox(hx + ux * 5.5f, hy + uy * 5.5f, ux, uy, 1.6f, 1.8f, SEA + 5, SEA + 8, worldCol(220, 120, 45, dist), worldCol(175, 95, 35, dist), worldCol(195, 105, 40, dist));
+    if (night) {
+      if ((tick % 40) < 16) zDot(zProject(kx, ky, top + 1), rgb(255, 30, 20));
+      zDot(zProject(hx - ux * 5.5f, hy - uy * 5.5f, SEA + 12), rgb(255, 240, 200));
+      zDot(zProject(hx + ux * 8.5f, hy + uy * 8.5f, SEA + 6), rgb(255, 240, 200));
+      for (int t = 4; t < PORT_PIER; t += 8) zDot(zProject(sx + ux * t + px * 2, sy + uy * t + py * 2, deckH + 2), rgb(255, 170, 60));
+    }
+  }
+}
+
+// Debug view (MAP_VIEW): the streamed map seen from above, 4x4 cells per pixel, north up. Roads
+// and buildings win over other ground in each 4x4 square so thin roads still show; ports are
+// yellow, bridges white, the plane a red dot. For checking highways and ports in recordings.
+void drawMapView() {
+  for (int py = 0; py < H; py++)
+    for (int px = 0; px < W; px++) {
+      int bestPri = -1; uint8_t best = 0;
+      for (int k = 0; k < 16; k++) {
+        int x = mapOX + px * 4 + (k & 3), y = mapOY + py * 4 + (k >> 2);
+        uint8_t c = cmap[((y & 255) << 8) | (x & 255)];
+        int m = c >> 3;
+        int pri = (m == M_ROAD || m == M_LAMP || m == M_TUNNEL) ? 3 : m >= M_ROOF ? 2 : MAT_WATER[m] ? 0 : 1;
+        if (pri > bestPri) { bestPri = pri; best = c; }
+      }
+      int m = best >> 3;
+      fb[py * W + px] = m == M_TUNNEL ? rgb(255, 0, 255) : (m == M_ROAD || m == M_LAMP) ? rgb(250, 250, 250) : fogPal[15][(best & 0xF8) | 4];
+    }
+  for (int i = 0; i < MAX_BRIDGES; i++)
+    if (bridges[i].used) blendLine((bridges[i].x0 - mapOX) / 4.0f, (bridges[i].y0 - mapOY) / 4.0f, (bridges[i].x1 - mapOX) / 4.0f, (bridges[i].y1 - mapOY) / 4.0f, 120, 255, 255, 256);
+  for (int i = 0; i < MAX_PORTS; i++)
+    if (ports[i].used) blendLine((ports[i].x - mapOX) / 4.0f, (ports[i].y - mapOY) / 4.0f, (ports[i].x + ports[i].dx * PORT_PIER - mapOX) / 4.0f, (ports[i].y + ports[i].dy * PORT_PIER - mapOY) / 4.0f, 255, 220, 0, 256);
+  int x = ((planeX >> 8) - mapOX) / 4, y = ((planeY >> 8) - mapOY) / 4;
+  if ((unsigned)x < W && (unsigned)y < H) fb[y * W + x] = rgb(255, 0, 0);
 }
 
 // ---------- hot air balloon ----------
@@ -2052,7 +2580,7 @@ bool balloonSteer(float &wantTurn) {
   float cx = balloon.x, cy = balloon.y, tx, ty;
   if (flyby == 1) {
     // a point 16 cells beside the balloon, on the far side from where it started out
-    tx = cx - passSide * passRX * 16; ty = cy - passSide * passRY * 16;
+    tx = cx - passSide * passRX * 12; ty = cy - passSide * passRY * 12;
     float along = (cx - px) * ch + (cy - py) * sh;
     if (along > 25) flybyAhead = true;                   // it's been in front of us
     float qx = tx - px, qy = ty - py;
@@ -2071,8 +2599,8 @@ bool balloonSteer(float &wantTurn) {
     tx = extX; ty = extY;
     float ex = extX - px, ey = extY - py;
     if (ex * ex + ey * ey < 25 * 25 || ex * ch + ey * sh < 0) { flyby = 1; flybyOrbit = false; flybyAhead = false; }
-    tx = flyby == 2 ? extX : cx - passSide * passRX * 16;
-    ty = flyby == 2 ? extY : cy - passSide * passRY * 16;
+    tx = flyby == 2 ? extX : cx - passSide * passRX * 12;
+    ty = flyby == 2 ? extY : cy - passSide * passRY * 12;
   }
   float diff = wrapPi(atan2f(ty - py, tx - px) - heading);
   wantTurn = clampf(-diff * 0.05f, -PL->maxTurn, PL->maxTurn);
@@ -2167,6 +2695,7 @@ void planeBasis() {
 // World position of a model point (f, r, u in cells) for the current attitude:
 // roll about the plane's own axis, then pitch, then the aerobatic offset, then heading.
 void planePoint(float f, float r, float u, int32_t &wx, int32_t &wy, float &wh) {
+  f *= PLANE_SCALE; r *= PLANE_SCALE; u *= PLANE_SCALE;   // model cells -> world cells
   float r2 = r * pbCos + u * pbSin;         // bank: right wing goes down when bank > 0
   float u2 = u * pbCos - r * pbSin;
   float f3 = f * ppCos - u2 * ppSin + offF; // pitch: nose up when pPitch > 0
@@ -2259,9 +2788,13 @@ void ssResolve(int bx0, int by0, int bx1, int by1) {
       if ((unsigned)sx >= W) continue;
       int i0 = (2 * y) * SS_N + 2 * x;
       int n = 0, r = 0, g = 0, b = 0;
+      int zt = zb[sy * W + sx];                          // terrain/bridge depth here, 2 per cell
       for (int k = 0; k < 4; k++) {
         int i = i0 + (k >> 1) * SS_N + (k & 1);
         if (ssZ[i] == SS_EMPTY) continue;
+        // hidden behind a building, hill or bridge that's nearer the camera (depth test, so the
+        // plane passing behind a tower disappears behind it instead of looking stuck in it)
+        if ((ssZ[i] >> 7) > zt + 1) continue;
         uint16_t c = ssCol[i];
         r += (c >> 11) << 3; g += ((c >> 5) & 63) << 2; b += (c & 31) << 3;
         n++;
@@ -2433,6 +2966,23 @@ void setupShadow() {
 // been shown, one is picked at random.
 bool buttonPressed() { return digitalRead(PIN_BTN) == LOW; }
 
+// DISPLAY_TUNE: BOOT steps to the next test set; its label is drawn top-left on a dark patch
+void tuneStep() {
+  static bool was = false;
+  bool now = buttonPressed();
+  if (now && !was) {
+    tuneIdx = (tuneIdx + 1) % TUNE_N;
+    applyDisplayProfile(TUNE_SET[tuneIdx]);
+    const DisplayProfile &p = TUNE_SET[tuneIdx];
+    Serial.printf(">> display test set %s: clk %02X reset %d precharge %d pre2 %d preV %02X vcomh %02X cc %02X/%02X/%02X master %d lutMin %d\n",
+                  p.name, p.clk, p.reset, p.precharge, p.pre2, p.preV, p.vcomh, p.ccA, p.ccB, p.ccC, p.master, p.lutMin);
+  }
+  was = now;
+  char lab[5]; snprintf(lab, sizeof(lab), "P%d", tuneIdx);
+  for (int y = 0; y < 9; y++) for (int x = 0; x < 6 * (int)strlen(lab) + 1; x++) fb[y * W + x] = 0;
+  drawText(1, 1, lab, rgb(255, 255, 255));
+}
+
 void drawStatBar(int y, const char *label, int value, uint16_t col) {
   drawText(8, y, label, rgb(150, 150, 160));
   for (int k = 0; k < 5; k++) {
@@ -2450,6 +3000,7 @@ void showcaseFrame(int idx, int f, bool chosen) {
   planeBasis();
   memset(fb, 0, sizeof(fb));
   for (int i = 0; i < W; i++) ybuf[i] = H;
+  memset(zb, 255, sizeof(zb));                           // nothing in front of the plane here
   // spotlight on the floor
   int spot[3] = { 55, 65, 85 };
   skyBlob(32 * 16, 35 * 16, 28 * 16, 5 * 16, spot, spot, 200);
@@ -2475,7 +3026,7 @@ int runSelection() {
   camA = 0; shear = 0;
   camFX = 1; camFY = 0; camRX = 0; camRY = -1;
   camX = planeX - (int32_t)(7.5f * 256); camY = planeY;   // close up, so the planes fill the screen
-  camH = planeAlt + 3.5f;
+  camH = planeAlt + 3.5f * PLANE_SCALE;                 // (keeps the plane where it was on screen)
   dl.glow = 0;
   planeShade = 256;
 
@@ -2543,6 +3094,26 @@ void generateWorld() {
     cityTarget = true; cityX = cx; cityY = cy;
     Serial.printf("Starting 200 cells from a city (search took %lu ms)\n", (unsigned long)(millis() - t0));
   }
+  if (DEBUG_START_AT_PORT) {                             // debug: start out at sea, flying at a port
+    const int DX[4] = { 1, -1, 0, 0 }, DY[4] = { 0, 0, 1, -1 };
+    bool found = false;
+    for (int r = 0; r <= 8 && !found; r++)
+      for (int j = -r; j <= r && !found; j++)
+        for (int i = -r; i <= r && !found; i++) {
+          int gx = (sx >> 8) + i, gy = (sy >> 8) + j, pcx, pcy, pR;
+          if (!cityParams(gx, gy, pcx, pcy, pR)) continue;
+          const HwBlock &B = hwBlock(gx, gy);
+          for (int k = 0; k < 4 && !found; k++)
+            if (B.portMask & (1 << k)) {
+              int px = pcx + DX[k] * B.portD[k], py = pcy + DY[k] * B.portD[k];
+              sx = px + DX[k] * 50; sy = py + DY[k] * 50;
+              heading = atan2f(-DY[k], -DX[k]);
+              cityTarget = true; cityX = pcx; cityY = pcy;
+              found = true;
+              Serial.printf("Debug: starting 50 cells out from a port\n");
+            }
+        }
+  }
   nextCitySearch = CITY_SEARCH_FRAMES;
   planeX = (int32_t)sx << 8;
   planeY = (int32_t)sy << 8;
@@ -2578,13 +3149,15 @@ void setup() {
   oled.begin(PIN_DC, PIN_RES, PIN_CS, SPI, SPI_HZ);
   oled.setRemapColorDepth(false, true, false, true, true, SSD1357_COLOR_MODE_65k);  // fixes red/blue swap
   dmaInit();                                   // from here on, frames go out by DMA
+  applyDisplayProfile(DISPLAY_TUNE ? TUNE_SET[0] : *PANEL);
+  Serial.printf("Display profile: %s\n", DISPLAY_TUNE ? TUNE_SET[0].name : PANEL->name);
   memset(fb, 0, sizeof(fb));
   blit();
   Serial.println("\nVoxel Flight");
   buildTables();
   memset(ssZ, 0xFF, sizeof(ssZ));              // plane drawing buffer starts empty
   Serial.printf("%d distance steps, view %d cells\n", numSteps, (int)ZFAR);
-  int pick = runSelection();
+  int pick = DISPLAY_TUNE ? 0 : runSelection();
   if (FORCE_PLANE >= 0) pick = FORCE_PLANE;
   PL = &PLANES[pick];
   tick = 0;
@@ -2619,6 +3192,7 @@ void loop() {
   streamMap(tox, toy, lag > 26 ? GEN_LINES_PER_FRAME : 1);
   scanBridges();
   updateBalloon();
+  updateBoats();
   uint32_t t2 = micros();
 
   shear = -tanf(camRoll);
@@ -2631,10 +3205,16 @@ void loop() {
   uint32_t tB = micros();
   drawSky();
   uint32_t tC = micros();
-  drawBridges();
+  if (revealSteps >= numSteps) {                // 3D objects wait until the terrain has faded in
+    drawBridges();
+    drawPorts();
+    drawBoats();
+  }
   drawBalloon();
   drawTrails();
   drawPlane();
+  if (MAP_VIEW) drawMapView();
+  if (DISPLAY_TUNE) tuneStep();
   uint32_t t3 = micros();
   sumTer += tB - tA; sumSky += tC - tB; sumObj += t3 - tC;
   blit();
